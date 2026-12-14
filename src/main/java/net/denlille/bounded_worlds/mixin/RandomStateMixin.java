@@ -17,14 +17,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Wraps the terrain density functions (finalDensity and
- * initialDensityWithoutJaggedness) with ZoneTerrainShaper so forced zones can
+ * initialDensityWithoutJaggedness) via ZoneTerrainShaper.wrap so forced zones can
  * raise islands / carve ocean basins. The chunk generator reads both slots
  * from the router record, so replacing them here reshapes actual terrain —
  * unlike the climate sampler, which only affects biome selection.
  *
  * Wrapping happens for every dimension's RandomState (the constructor has no
- * dimension context), but the shaper itself is identity-gated to the
- * overworld's RandomState at compute time and is a pure passthrough
+ * dimension context), but the shaping weights are identity-gated to the
+ * overworld's RandomState at compute time and are 0 (a passthrough)
  * everywhere else.
  */
 @Mixin(value = RandomState.class, priority = 500)
@@ -39,8 +39,8 @@ public abstract class RandomStateMixin {
     private void boundedWorlds$wrapTerrainDensity(NoiseGeneratorSettings settings,
                                                    HolderGetter<NormalNoise.NoiseParameters> noiseParameters,
                                                    long seed, CallbackInfo ci) {
-        DensityFunction shapedInitial = new ZoneTerrainShaper(this.router.initialDensityWithoutJaggedness(), this);
-        DensityFunction shapedFinal = new ZoneTerrainShaper(this.router.finalDensity(), this);
+        DensityFunction shapedInitial = ZoneTerrainShaper.wrap(this.router.initialDensityWithoutJaggedness(), this);
+        DensityFunction shapedFinal = ZoneTerrainShaper.wrap(this.router.finalDensity(), this);
 
         this.router = new NoiseRouter(
                 this.router.barrierNoise(),
