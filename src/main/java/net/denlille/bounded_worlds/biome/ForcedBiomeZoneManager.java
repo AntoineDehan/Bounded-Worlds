@@ -64,6 +64,15 @@ public class ForcedBiomeZoneManager {
             }
         }
 
+        /**
+         * Removes a zone registered during first-run setup that turned out
+         * useless (its structure could not generate). hasShapingZones stays
+         * as is: a stale true only costs a little extra work.
+         */
+        public void removeZone(ForcedBiomeZone zone) {
+            zones.remove(zone);
+        }
+
         public void setBorderRing(BorderBiomeRing ring) {
             this.borderRing = ring;
             if (ring.terrainShaping() != ForcedBiomeZone.TerrainShaping.NONE) {

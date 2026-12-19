@@ -327,11 +327,34 @@ public class StructureScanner {
             }
         }
 
+        // Pass 2: zone-backed cells. A zone whose structure still fails to
+        // generate (e.g. a pyramid on terrain below sea level) is removed
+        // right away: it would otherwise stay as a structure-less biome patch.
+        ForcedBiomeZoneManager.DimensionEntry dimensionEntry = ForcedBiomeZoneManager.entryFor(level);
+        List<ChunkPos> noZoneFits = new ArrayList<>();
         for (ChunkPos cell : needZone) {
-            createZoneForCell(level, structure, cell.getMiddleBlockX(), cell.getMiddleBlockZ(),
+            ForcedBiomeZone zone = createZoneForCell(level, structure, cell.getMiddleBlockX(), cell.getMiddleBlockZ(),
                     center, radius, sizeCategory, random, structureId, biomeSource, sampler);
+            if (zone == null) {
+                noZoneFits.add(cell);
+                continue;
+            }
             GenerateResult result = tryGenerateAtCell(level, structure, biomeSource, randomState, cell);
             if (result != null) return result;
+            if (dimensionEntry != null) dimensionEntry.removeZone(zone);
+            BoundedWorlds.LOGGER.info("[Bounded Worlds]   {} could not generate at cell ({}, {}) — " +
+                    "removed its biome zone, trying the next cell.", structureId, cell.x, cell.z);
+        }
+
+        // Pass 3, last resort: cells where no zone fits, the structure then
+        // generates in the surrounding biome — better than not existing.
+        for (ChunkPos cell : noZoneFits) {
+            GenerateResult result = tryGenerateAtCell(level, structure, biomeSource, randomState, cell);
+            if (result != null) {
+                BoundedWorlds.LOGGER.warn("[Bounded Worlds]   No biome zone fits for {} — placed it at cell " +
+                        "({}, {}) in the surrounding biome as a last resort.", structureId, cell.x, cell.z);
+                return result;
+            }
         }
 
         BoundedWorlds.LOGGER.warn("[Bounded Worlds]   No usable free placement cell left for {} " +
@@ -371,19 +394,20 @@ public class StructureScanner {
      * Registers a forced biome zone on a placement cell so the structure's
      * biome (and terrain) fit. Picks the structure biome whose climate best
      * matches the cell; the zone shrinks (down to 150 blocks) to fit near the
-     * border or between other zones, and is skipped entirely as a last resort —
-     * the caller places the structure in the surrounding biome anyway.
+     * border or between other zones. Returns null when no zone fits; the
+     * caller then keeps the cell for its last-resort pass.
      */
-    private static void createZoneForCell(ServerLevel level, Structure structure, int blockX, int blockZ,
+    @Nullable
+    private static ForcedBiomeZone createZoneForCell(ServerLevel level, Structure structure, int blockX, int blockZ,
                                           BlockPos center, int radius, BiomeZoneSize sizeCategory,
                                           Random random, String structureId,
                                           BiomeSource biomeSource, @Nullable Climate.Sampler sampler) {
         ForcedBiomeZoneManager.DimensionEntry dimensionEntry = ForcedBiomeZoneManager.entryFor(level);
-        if (dimensionEntry == null) return;
+        if (dimensionEntry == null) return null;
 
         List<Holder<Biome>> members = new ArrayList<>();
         structure.biomes().forEach(members::add);
-        if (members.isEmpty()) return;
+        if (members.isEmpty()) return null;
         members.sort(java.util.Comparator.comparing(h -> h.unwrapKey()
                 .map(k -> k.location().toString()).orElse("")));
 
@@ -420,9 +444,9 @@ public class StructureScanner {
             }
         }
         if (zoneSize < 0) {
-            BoundedWorlds.LOGGER.warn("[Bounded Worlds]   No biome zone fits at cell ({}, {}) — " +
-                    "placing {} in the surrounding biome as a last resort.", blockX, blockZ, structureId);
-            return;
+            BoundedWorlds.LOGGER.info("[Bounded Worlds]   No biome zone fits at cell ({}, {}) for {}.",
+                    blockX, blockZ, structureId);
+            return null;
         }
         if (zoneSize < preferred) {
             BoundedWorlds.LOGGER.info("[Bounded Worlds]   Zone at cell ({}, {}) shrunk to {} to fit.",
@@ -444,6 +468,7 @@ public class StructureScanner {
         dimensionEntry.addZone(zone);
         BoundedWorlds.LOGGER.info("[Bounded Worlds]   Created forced biome zone {} at cell ({}, {}), size {}, terrain={}, halo={}",
                 biomeName, blockX, blockZ, zoneSize, shaping, Math.round(climateHalo));
+        return zone;
     }
 
     @Nullable
@@ -735,7 +760,8 @@ public class StructureScanner {
             }
         }
 
-        BoundedWorlds.LOGGER.warn("[Bounded Worlds]   Fallback: Structure.generate() failed even in forced biome zone for {}", structureId);
+        dimensionEntry.removeZone(zone);
+        BoundedWorlds.LOGGER.warn("[Bounded Worlds]   Fallback: Structure.generate() failed even in forced biome zone for {} — zone removed.", structureId);
         return null;
     }
 
