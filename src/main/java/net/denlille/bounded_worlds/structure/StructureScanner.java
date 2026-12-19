@@ -39,6 +39,7 @@ import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -302,11 +303,58 @@ public class StructureScanner {
             if (result != null) return result;
         }
 
+        // Zone-backed cells, best climate fit first: a desert zone lands where it
+        // is already warm and dry rather than on the first cell found (often
+        // next to snow). Cells keep their original order on ties.
+        if (sampler != null) {
+            List<List<Climate.ParameterPoint>> memberPoints = new ArrayList<>();
+            structure.biomes().forEach(member -> {
+                List<Climate.ParameterPoint> points = ClimateMatcher.getParameterPoints(member, biomeSource);
+                if (!points.isEmpty()) memberPoints.add(points);
+            });
+            if (!memberPoints.isEmpty()) {
+                Map<Long, Long> fit = new HashMap<>();
+                for (ChunkPos cell : needZone) {
+                    Climate.TargetPoint sampled = sampler.sample(
+                            cell.getMiddleBlockX() >> 2, 64 >> 2, cell.getMiddleBlockZ() >> 2);
+                    long best = Long.MAX_VALUE;
+                    for (List<Climate.ParameterPoint> points : memberPoints) {
+                        best = Math.min(best, ClimateMatcher.bestDistanceSq(sampled, points));
+                    }
+                    fit.put(cell.toLong(), best);
+                }
+                needZone.sort(java.util.Comparator.comparingLong(cell -> fit.get(cell.toLong())));
+            }
+        }
+
+        // Pass 2: zone-backed cells. A zone whose structure still fails to
+        // generate (e.g. a pyramid on terrain below sea level) is removed
+        // right away: it would otherwise stay as a structure-less biome patch.
+        ForcedBiomeZoneManager.DimensionEntry dimensionEntry = ForcedBiomeZoneManager.entryFor(level);
+        List<ChunkPos> noZoneFits = new ArrayList<>();
         for (ChunkPos cell : needZone) {
-            createZoneForCell(level, structure, cell.getMiddleBlockX(), cell.getMiddleBlockZ(),
+            ForcedBiomeZone zone = createZoneForCell(level, structure, cell.getMiddleBlockX(), cell.getMiddleBlockZ(),
                     center, radius, sizeCategory, random, structureId, biomeSource, sampler);
+            if (zone == null) {
+                noZoneFits.add(cell);
+                continue;
+            }
             GenerateResult result = tryGenerateAtCell(level, structure, biomeSource, randomState, cell);
             if (result != null) return result;
+            if (dimensionEntry != null) dimensionEntry.removeZone(zone);
+            BoundedWorlds.LOGGER.info("[Bounded Worlds]   {} could not generate at cell ({}, {}) — " +
+                    "removed its biome zone, trying the next cell.", structureId, cell.x, cell.z);
+        }
+
+        // Pass 3, last resort: cells where no zone fits, the structure then
+        // generates in the surrounding biome — better than not existing.
+        for (ChunkPos cell : noZoneFits) {
+            GenerateResult result = tryGenerateAtCell(level, structure, biomeSource, randomState, cell);
+            if (result != null) {
+                BoundedWorlds.LOGGER.warn("[Bounded Worlds]   No biome zone fits for {} — placed it at cell " +
+                        "({}, {}) in the surrounding biome as a last resort.", structureId, cell.x, cell.z);
+                return result;
+            }
         }
 
         BoundedWorlds.LOGGER.warn("[Bounded Worlds]   No usable free placement cell left for {} " +
@@ -346,47 +394,27 @@ public class StructureScanner {
      * Registers a forced biome zone on a placement cell so the structure's
      * biome (and terrain) fit. Picks the structure biome whose climate best
      * matches the cell; the zone shrinks (down to 150 blocks) to fit near the
-     * border or between other zones, and is skipped entirely as a last resort —
-     * the caller places the structure in the surrounding biome anyway.
+     * border or between other zones. Returns null when no zone fits; the
+     * caller then keeps the cell for its last-resort pass.
      */
-    private static void createZoneForCell(ServerLevel level, Structure structure, int blockX, int blockZ,
+    @Nullable
+    private static ForcedBiomeZone createZoneForCell(ServerLevel level, Structure structure, int blockX, int blockZ,
                                           BlockPos center, int radius, BiomeZoneSize sizeCategory,
                                           Random random, String structureId,
                                           BiomeSource biomeSource, @Nullable Climate.Sampler sampler) {
         ForcedBiomeZoneManager.DimensionEntry dimensionEntry = ForcedBiomeZoneManager.entryFor(level);
-        if (dimensionEntry == null) return;
-
-        // Preferred: at least 250 blocks so the whole structure sits in-biome;
-        // shrink toward 150 (still covers the biome check and most footprints)
-        int preferred = Math.max(sizeCategory.randomSize(random), 250);
-        int zoneSize = -1;
-        for (int candidate = preferred; candidate >= 150; candidate -= 25) {
-            if (isValidZonePlacement(blockX, blockZ, center.getX(), center.getZ(), radius,
-                    ForcedBiomeZone.maxFootprint(candidate), dimensionEntry)) {
-                zoneSize = candidate;
-                break;
-            }
-        }
-        if (zoneSize < 0) {
-            BoundedWorlds.LOGGER.warn("[Bounded Worlds]   No biome zone fits at cell ({}, {}) — " +
-                    "placing {} in the surrounding biome as a last resort.", blockX, blockZ, structureId);
-            return;
-        }
-        if (zoneSize < preferred) {
-            BoundedWorlds.LOGGER.info("[Bounded Worlds]   Zone at cell ({}, {}) shrunk to {} to fit.",
-                    blockX, blockZ, zoneSize);
-        }
+        if (dimensionEntry == null) return null;
 
         List<Holder<Biome>> members = new ArrayList<>();
         structure.biomes().forEach(members::add);
-        if (members.isEmpty()) return;
+        if (members.isEmpty()) return null;
         members.sort(java.util.Comparator.comparing(h -> h.unwrapKey()
                 .map(k -> k.location().toString()).orElse("")));
 
         // Biome member whose climate best matches the cell — minimal disturbance
         Holder<Biome> chosen = members.get(0);
-        if (sampler != null) {
-            Climate.TargetPoint sampled = sampler.sample(blockX >> 2, 64 >> 2, blockZ >> 2);
+        Climate.TargetPoint sampled = sampler != null ? sampler.sample(blockX >> 2, 64 >> 2, blockZ >> 2) : null;
+        if (sampled != null) {
             long bestDist = Long.MAX_VALUE;
             for (Holder<Biome> member : members) {
                 List<Climate.ParameterPoint> points = ClimateMatcher.getParameterPoints(member, biomeSource);
@@ -398,24 +426,49 @@ public class StructureScanner {
                 }
             }
         }
-
         ZoneClimateTarget morphTarget = ClimateMatcher.computeMorphTarget(chosen, biomeSource, sampler, blockX, blockZ);
+
+        // Preferred: at least 250 blocks so the whole structure sits in-biome;
+        // shrink toward 150 (still covers the biome check and most footprints).
+        // Spacing uses this zone's real climate halo, known now that the biome is.
+        int preferred = Math.max(sizeCategory.randomSize(random), 250);
+        int zoneSize = -1;
+        double climateHalo = 0;
+        for (int candidate = preferred; candidate >= 150; candidate -= 25) {
+            double halo = ForcedBiomeZone.climateHaloFor(candidate, morphTarget, sampled);
+            if (isValidZonePlacement(blockX, blockZ, center.getX(), center.getZ(), radius,
+                    ForcedBiomeZone.maxFootprint(candidate, halo), dimensionEntry)) {
+                zoneSize = candidate;
+                climateHalo = halo;
+                break;
+            }
+        }
+        if (zoneSize < 0) {
+            BoundedWorlds.LOGGER.info("[Bounded Worlds]   No biome zone fits at cell ({}, {}) for {}.",
+                    blockX, blockZ, structureId);
+            return null;
+        }
+        if (zoneSize < preferred) {
+            BoundedWorlds.LOGGER.info("[Bounded Worlds]   Zone at cell ({}, {}) shrunk to {} to fit.",
+                    blockX, blockZ, zoneSize);
+        }
+
         ForcedBiomeZone.TerrainShaping shaping = ForcedBiomeZone.TerrainShaping.NONE;
-        if (sampler != null) {
+        if (sampled != null) {
             boolean wantsWater = chosen.is(BiomeTags.IS_OCEAN) || chosen.is(BiomeTags.IS_DEEP_OCEAN)
                     || chosen.is(BiomeTags.IS_RIVER);
-            boolean oceanicTerrain = ClimateMatcher.isOceanicSample(
-                    sampler.sample(blockX >> 2, 64 >> 2, blockZ >> 2));
+            boolean oceanicTerrain = ClimateMatcher.isOceanicSample(sampled);
             if (!wantsWater && oceanicTerrain) shaping = ForcedBiomeZone.TerrainShaping.RAISE_ISLAND;
             if (wantsWater && !oceanicTerrain) shaping = ForcedBiomeZone.TerrainShaping.CARVE_BASIN;
         }
 
         String biomeName = chosen.unwrapKey().map(k -> k.location().toString()).orElse("unknown");
         ForcedBiomeZone zone = new ForcedBiomeZone(blockX, blockZ, zoneSize, chosen,
-                biomeName + " (for " + structureId + ")", morphTarget, shaping);
+                biomeName + " (for " + structureId + ")", morphTarget, shaping, climateHalo);
         dimensionEntry.addZone(zone);
-        BoundedWorlds.LOGGER.info("[Bounded Worlds]   Created forced biome zone {} at cell ({}, {}), size {}, terrain={}",
-                biomeName, blockX, blockZ, zoneSize, shaping);
+        BoundedWorlds.LOGGER.info("[Bounded Worlds]   Created forced biome zone {} at cell ({}, {}), size {}, terrain={}, halo={}",
+                biomeName, blockX, blockZ, zoneSize, shaping, Math.round(climateHalo));
+        return zone;
     }
 
     @Nullable
@@ -606,7 +659,9 @@ public class StructureScanner {
 
             for (BiomeScanner.ClimateSample sample : biomeScanResult.climateSamples()) {
                 if (!ClimateMatcher.matchesTerrainKind(sample.climate(), terrainKind)) continue;
-                if (!isValidZonePlacement(sample.x(), sample.z(), centerX, centerZ, effectiveRadius, zoneMaxRadius, dimensionEntry)) continue;
+                double footprint = ForcedBiomeZone.maxFootprint(zoneSize,
+                        ForcedBiomeZone.climateHaloAt(zoneSize, points, sample.climate()));
+                if (!isValidZonePlacement(sample.x(), sample.z(), centerX, centerZ, effectiveRadius, footprint, dimensionEntry)) continue;
 
                 long dist = ClimateMatcher.bestDistanceSq(sample.climate(), points);
                 if (dist < bestDist) {
@@ -648,11 +703,13 @@ public class StructureScanner {
         // never oceanic — the candidates exclude ocean/river biomes above).
         ZoneClimateTarget morphTarget = null;
         ForcedBiomeZone.TerrainShaping terrainShaping = ForcedBiomeZone.TerrainShaping.NONE;
+        Climate.TargetPoint natural = null;
         try {
             Climate.Sampler sampler = level.getChunkSource().randomState().sampler();
             morphTarget = ClimateMatcher.computeMorphTarget(
                     chosenBiome, biomeSource, sampler, placement.getX(), placement.getZ());
-            if (ClimateMatcher.isOceanicSample(sampler.sample(placement.getX() >> 2, 64 >> 2, placement.getZ() >> 2))) {
+            natural = sampler.sample(placement.getX() >> 2, 64 >> 2, placement.getZ() >> 2);
+            if (ClimateMatcher.isOceanicSample(natural)) {
                 terrainShaping = ForcedBiomeZone.TerrainShaping.RAISE_ISLAND;
             }
         } catch (Exception e) {
@@ -661,7 +718,8 @@ public class StructureScanner {
 
         String desc = biomeName + " (fallback for " + structureId + ")";
         ForcedBiomeZone zone = new ForcedBiomeZone(placement.getX(), placement.getZ(), zoneSize,
-                chosenBiome, desc, morphTarget, terrainShaping);
+                chosenBiome, desc, morphTarget, terrainShaping,
+                ForcedBiomeZone.climateHaloFor(zoneSize, morphTarget, natural));
         dimensionEntry.addZone(zone);
 
         BoundedWorlds.LOGGER.info("[Bounded Worlds]   Fallback: created forced biome zone {} at ({}, {}), size {}",
@@ -702,7 +760,8 @@ public class StructureScanner {
             }
         }
 
-        BoundedWorlds.LOGGER.warn("[Bounded Worlds]   Fallback: Structure.generate() failed even in forced biome zone for {}", structureId);
+        dimensionEntry.removeZone(zone);
+        BoundedWorlds.LOGGER.warn("[Bounded Worlds]   Fallback: Structure.generate() failed even in forced biome zone for {} — zone removed.", structureId);
         return null;
     }
 

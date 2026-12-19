@@ -94,9 +94,18 @@ public final class ClimateMatcher {
         }
     }
 
+    // Weight of the terrain dimensions (continentalness, erosion, weirdness)
+    // against temperature/humidity in placement distances. The zone halo can
+    // morph temperature and humidity, but not the terrain: a relief biome must
+    // land on matching relief, and a moderately worse climate is the cheaper
+    // mismatch. Applied to the distance, so squared terms are scaled by its square.
+    // Biomes that accept any terrain are unaffected (their terrain distance is 0).
+    private static final long TERRAIN_WEIGHT_SQ = 3 * 3;
+
     /**
      * Squared climate distance between a sampled point and a target parameter
-     * point, using the same per-dimension metric as vanilla's RTree lookup.
+     * point, per-dimension like vanilla's RTree lookup, with the terrain
+     * dimensions weighted (TERRAIN_WEIGHT_SQ) for placement purposes.
      * The depth parameter is ignored: it depends on the sampling Y and is not
      * meaningful for choosing a horizontal placement.
      */
@@ -104,9 +113,10 @@ public final class ClimateMatcher {
         long d = 0;
         d += square(distanceTo(target.temperature(), sampled.temperature()));
         d += square(distanceTo(target.humidity(), sampled.humidity()));
-        d += square(distanceTo(target.continentalness(), sampled.continentalness()));
-        d += square(distanceTo(target.erosion(), sampled.erosion()));
-        d += square(distanceTo(target.weirdness(), sampled.weirdness()));
+        long terrain = square(distanceTo(target.continentalness(), sampled.continentalness()))
+                + square(distanceTo(target.erosion(), sampled.erosion()))
+                + square(distanceTo(target.weirdness(), sampled.weirdness()));
+        d += TERRAIN_WEIGHT_SQ * terrain;
         d += square(target.offset());
         return d;
     }

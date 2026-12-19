@@ -25,6 +25,7 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
@@ -34,8 +35,10 @@ import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraftforge.event.server.ServerStartingEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 
+import javax.annotation.Nullable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,9 +56,41 @@ public class WorldBorderHandler {
     private record CustomDimension(ServerLevel level, ForcedBiomeZoneManager.DimensionEntry entry,
                                    RequirementsConfig.DimensionRequirements requirements) {}
 
+    private static final WorldBorderHandler SETUP = new WorldBorderHandler();
+    // Server the setup last ran for — the early hook and the event fallback
+    // must not both run it for the same start
+    @Nullable
+    private static volatile MinecraftServer setUpFor;
+
+    /**
+     * Runs the setup before the spawn area is generated (MinecraftServerMixin,
+     * head of prepareLevels): levels and the initial spawn exist by then, and
+     * zones, the border ring and terrain shaping apply to the spawn chunks too.
+     * ServerStartingEvent used to fire after them, leaving a vanilla square
+     * of ~19×19 chunks wherever a zone overlapped the spawn area.
+     */
+    public static void beforeSpawnPreparation(MinecraftServer server) {
+        if (setUpFor == server) return;
+        setUpFor = server;
+        SETUP.setup(server);
+    }
+
+    /** Fallback if the early hook did not run (e.g. another mod replaced prepareLevels). */
     @SubscribeEvent
     public void onServerStarting(ServerStartingEvent event) {
-        ServerLevel overworld = event.getServer().getLevel(Level.OVERWORLD);
+        if (setUpFor == event.getServer()) return;
+        BoundedWorlds.LOGGER.warn("[Bounded Worlds] Early setup hook did not run — setting up at server start; " +
+                "zones will not apply to the already generated spawn area.");
+        beforeSpawnPreparation(event.getServer());
+    }
+
+    @SubscribeEvent
+    public void onServerStopped(ServerStoppedEvent event) {
+        setUpFor = null;
+    }
+
+    private void setup(MinecraftServer server) {
+        ServerLevel overworld = server.getLevel(Level.OVERWORLD);
         if (overworld == null) {
             return;
         }
@@ -69,7 +104,7 @@ public class WorldBorderHandler {
 
         BlockPos spawnPos = overworld.getSharedSpawnPos();
 
-        Path worldDir = event.getServer().getWorldPath(LevelResource.ROOT);
+        Path worldDir = server.getWorldPath(LevelResource.ROOT);
         Path markerPath = worldDir.resolve(MARKER_FILE);
         boolean firstRun = !Files.exists(markerPath);
 
@@ -101,7 +136,7 @@ public class WorldBorderHandler {
         ForcedBiomeZoneManager.clear();
         ForcedBiomeZoneManager.setTerrainShapingEnabled(ModConfigs.TERRAIN_SHAPING.get());
         ForcedBiomeZoneManager.DimensionEntry overworldEntry = ForcedBiomeZoneManager.register(overworld);
-        ServerLevel nether = event.getServer().getLevel(Level.NETHER);
+        ServerLevel nether = server.getLevel(Level.NETHER);
         ForcedBiomeZoneManager.DimensionEntry netherEntry = nether != null
                 ? ForcedBiomeZoneManager.register(nether) : null;
 
@@ -124,7 +159,7 @@ public class WorldBorderHandler {
                 continue; // handled by their dedicated phases below
             }
 
-            ServerLevel dimLevel = event.getServer().getLevel(ResourceKey.create(Registries.DIMENSION, dimensionId));
+            ServerLevel dimLevel = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimensionId));
             if (dimLevel == null) {
                 BoundedWorlds.LOGGER.warn("[Bounded Worlds] Dimension {} not found — is the mod/datapack installed? Entry skipped.",
                         dimensionId);
@@ -166,7 +201,7 @@ public class WorldBorderHandler {
             // still exists, register it on demand so the zones keep applying
             // (chunks were already generated with them).
             if (target == null) {
-                ServerLevel dimLevel = event.getServer().getLevel(ResourceKey.create(Registries.DIMENSION, dimensionId));
+                ServerLevel dimLevel = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimensionId));
                 if (dimLevel != null) {
                     target = ForcedBiomeZoneManager.register(dimLevel);
                     BoundedWorlds.LOGGER.info("[Bounded Worlds] Registered {} for {} persisted zone(s) " +

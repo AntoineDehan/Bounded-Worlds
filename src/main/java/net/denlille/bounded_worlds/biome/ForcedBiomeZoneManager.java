@@ -64,6 +64,15 @@ public class ForcedBiomeZoneManager {
             }
         }
 
+        /**
+         * Removes a zone registered during first-run setup that turned out
+         * useless (its structure could not generate). hasShapingZones stays
+         * as is: a stale true only costs a little extra work.
+         */
+        public void removeZone(ForcedBiomeZone zone) {
+            zones.remove(zone);
+        }
+
         public void setBorderRing(BorderBiomeRing ring) {
             this.borderRing = ring;
             if (ring.terrainShaping() != ForcedBiomeZone.TerrainShaping.NONE) {
@@ -133,8 +142,24 @@ public class ForcedBiomeZoneManager {
         return null;
     }
 
+    /**
+     * Whether biome or climate overrides can apply anywhere in this block
+     * rectangle: forced zones and their halos, the border ring, or the
+     * directional bias (overworld-wide). Conservative — false means the
+     * vanilla result is guaranteed.
+     */
+    public static boolean mayAffectBiomes(DimensionEntry entry, int minX, int minZ, int maxX, int maxZ) {
+        if (entry.overworld && DirectionalClimateManager.isEnabled()) return true;
+        for (ForcedBiomeZone zone : entry.zones) {
+            if (zone.mayAffectArea(minX, minZ, maxX, maxZ)) return true;
+        }
+        BorderBiomeRing ring = entry.borderRing;
+        return ring != null && ring.mayAffectArea(minX, minZ, maxX, maxZ);
+    }
+
+    /** Resolves the dimension entry owning this biome source instance, or null. */
     @Nullable
-    private static DimensionEntry entryForBiomeSource(Object biomeSource) {
+    public static DimensionEntry entryForBiomeSource(Object biomeSource) {
         for (DimensionEntry entry : entries) {
             if (entry.biomeSource == biomeSource) {
                 return entry;
@@ -188,7 +213,16 @@ public class ForcedBiomeZoneManager {
     }
 
     /** A climate morphing to apply at a position: blend strength + target values. */
-    public record ClimateMorph(double factor, ZoneClimateTarget target) {}
+    /**
+     * A climate morphing to apply at a position. Temperature and humidity blend
+     * with {@code factor} over the (gap-sized) climate halo. Continentalness only
+     * blends when the terrain is reshaped too, with {@code continentalnessFactor}
+     * over the terrain halo, so biome and terrain stay consistent. Erosion and
+     * weirdness are never blended: they follow the real terrain, and pulling them
+     * toward the target painted unrelated biomes (cherry groves, peaks, river
+     * strips where weirdness crossed 0) around zones.
+     */
+    public record ClimateMorph(double factor, double continentalnessFactor, ZoneClimateTarget target) {}
 
     /**
      * The climate morphing affecting a block position in this dimension, or null.
@@ -201,7 +235,9 @@ public class ForcedBiomeZoneManager {
             if (target == null) continue;
             double factor = zone.morphFactor(blockX, blockZ);
             if (factor > 0) {
-                return new ClimateMorph(factor, target);
+                double continentalnessFactor = zone.terrainShaping() != ForcedBiomeZone.TerrainShaping.NONE
+                        ? zone.edgeFactor(blockX, blockZ) : 0.0;
+                return new ClimateMorph(factor, continentalnessFactor, target);
             }
         }
 
@@ -209,7 +245,9 @@ public class ForcedBiomeZoneManager {
         if (ring != null && ring.climateTarget() != null) {
             double factor = ring.edgeFactor(blockX, blockZ);
             if (factor > 0) {
-                return new ClimateMorph(factor, ring.climateTarget());
+                double continentalnessFactor = ring.terrainShaping() != ForcedBiomeZone.TerrainShaping.NONE
+                        ? factor : 0.0;
+                return new ClimateMorph(factor, continentalnessFactor, ring.climateTarget());
             }
         }
         return null;

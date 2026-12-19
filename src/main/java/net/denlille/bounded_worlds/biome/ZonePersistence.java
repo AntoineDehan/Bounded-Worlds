@@ -94,6 +94,7 @@ public final class ZonePersistence {
             t.addProperty("weirdness", target.weirdness());
             z.add("climateTarget", t);
         }
+        z.addProperty("climateHaloWidth", zone.climateHaloWidth());
         zoneArray.add(z);
     }
 
@@ -181,6 +182,8 @@ public final class ZonePersistence {
                 biome,
                 z.get("description").getAsString(),
                 target,
-                terrainShaping);
+                terrainShaping,
+                // Absent in zones saved before 0.7.0: base halo
+                z.has("climateHaloWidth") ? z.get("climateHaloWidth").getAsDouble() : -1);
     }
 }
