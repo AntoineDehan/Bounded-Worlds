@@ -158,13 +158,17 @@ public class BiomeZonePlanner {
 
             String dirInfo = directional != null ? " [" + tempCategory + "/" + humidCategory + "]" : "";
             String desc = biomeName + " for " + req.description();
+            Climate.TargetPoint natural = sampler != null
+                    ? sampler.sample(placement.getX() >> 2, 64 >> 2, placement.getZ() >> 2) : null;
+            double climateHalo = ForcedBiomeZone.climateHaloFor(zoneSize, morphTarget, natural);
             ForcedBiomeZone zone = new ForcedBiomeZone(placement.getX(), placement.getZ(), zoneSize,
-                    chosenBiome, desc, morphTarget, terrainShaping);
+                    chosenBiome, desc, morphTarget, terrainShaping, climateHalo);
             plannedZones.add(zone);
             allZones.add(zone);
 
-            BoundedWorlds.LOGGER.info("[Bounded Worlds] Planned forced zone: {} at ({}, {}), size {} ({}, {}, terrain={}){}",
-                    desc, placement.getX(), placement.getZ(), zoneSize, sizeCategory.name(), placementMode, terrainShaping, dirInfo);
+            BoundedWorlds.LOGGER.info("[Bounded Worlds] Planned forced zone: {} at ({}, {}), size {} ({}, {}, terrain={}, halo={}){}",
+                    desc, placement.getX(), placement.getZ(), zoneSize, sizeCategory.name(), placementMode, terrainShaping,
+                    Math.round(climateHalo), dirInfo);
         }
 
         return plannedZones;
@@ -242,7 +246,9 @@ public class BiomeZonePlanner {
             if (!ClimateMatcher.matchesTerrainKind(sample.climate(), requiredTerrain)) {
                 continue;
             }
-            if (!isValidPlacement(sample.x(), sample.z(), centerX, centerZ, worldRadius, zoneSize, existingZones)) {
+            double footprint = ForcedBiomeZone.maxFootprint(zoneSize,
+                    ForcedBiomeZone.climateHaloAt(zoneSize, targetPoints, sample.climate()));
+            if (!isValidPlacement(sample.x(), sample.z(), centerX, centerZ, worldRadius, footprint, existingZones)) {
                 continue;
             }
             if (directional != null && !directional.isInCorrectRegion(
@@ -372,7 +378,8 @@ public class BiomeZonePlanner {
                 int px = base.getX() + offset[0];
                 int pz = base.getZ() + offset[1];
 
-                if (!isValidPlacement(px, pz, centerX, centerZ, worldRadius, zoneSize, existingZones)) {
+                if (!isValidPlacement(px, pz, centerX, centerZ, worldRadius,
+                        ForcedBiomeZone.maxFootprint(zoneSize), existingZones)) {
                     continue;
                 }
 
@@ -411,7 +418,8 @@ public class BiomeZonePlanner {
             int px = centerX + (int) (Math.cos(angle) * dist);
             int pz = centerZ + (int) (Math.sin(angle) * dist);
 
-            if (!isValidPlacement(px, pz, centerX, centerZ, worldRadius, zoneSize, existingZones)) {
+            if (!isValidPlacement(px, pz, centerX, centerZ, worldRadius,
+                        ForcedBiomeZone.maxFootprint(zoneSize), existingZones)) {
                 continue;
             }
 
@@ -428,11 +436,9 @@ public class BiomeZonePlanner {
     }
 
     private static boolean isValidPlacement(int px, int pz, int centerX, int centerZ,
-                                             int worldRadius, int zoneSize,
+                                             int worldRadius, double maxRadius,
                                              List<ForcedBiomeZone> existingZones) {
-        // Max extent of the zone: noise distortion + climate morphing halo
-        double maxRadius = ForcedBiomeZone.maxFootprint(zoneSize);
-
+        // maxRadius: max extent of the new zone (noise distortion + climate halo)
         long dx = (long)(px - centerX);
         long dz = (long)(pz - centerZ);
         double distFromCenter = Math.sqrt(dx * dx + dz * dz);

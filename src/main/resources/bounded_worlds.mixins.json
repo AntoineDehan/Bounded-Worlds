@@ -9,6 +9,7 @@
     "BiomeSourceMixin",
     "ChunkGeneratorMixin",
     "ClimateSamplerMixin",
+    "MinecraftServerMixin",
     "MultiNoiseBiomeSourceAccessor",
     "RandomStateMixin",
     "StructureManagerAccessor"

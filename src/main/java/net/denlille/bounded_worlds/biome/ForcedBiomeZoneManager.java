@@ -204,7 +204,16 @@ public class ForcedBiomeZoneManager {
     }
 
     /** A climate morphing to apply at a position: blend strength + target values. */
-    public record ClimateMorph(double factor, ZoneClimateTarget target) {}
+    /**
+     * A climate morphing to apply at a position. Temperature and humidity blend
+     * with {@code factor} over the (gap-sized) climate halo. Continentalness only
+     * blends when the terrain is reshaped too, with {@code continentalnessFactor}
+     * over the terrain halo, so biome and terrain stay consistent. Erosion and
+     * weirdness are never blended: they follow the real terrain, and pulling them
+     * toward the target painted unrelated biomes (cherry groves, peaks, river
+     * strips where weirdness crossed 0) around zones.
+     */
+    public record ClimateMorph(double factor, double continentalnessFactor, ZoneClimateTarget target) {}
 
     /**
      * The climate morphing affecting a block position in this dimension, or null.
@@ -217,7 +226,9 @@ public class ForcedBiomeZoneManager {
             if (target == null) continue;
             double factor = zone.morphFactor(blockX, blockZ);
             if (factor > 0) {
-                return new ClimateMorph(factor, target);
+                double continentalnessFactor = zone.terrainShaping() != ForcedBiomeZone.TerrainShaping.NONE
+                        ? zone.edgeFactor(blockX, blockZ) : 0.0;
+                return new ClimateMorph(factor, continentalnessFactor, target);
             }
         }
 
@@ -225,7 +236,9 @@ public class ForcedBiomeZoneManager {
         if (ring != null && ring.climateTarget() != null) {
             double factor = ring.edgeFactor(blockX, blockZ);
             if (factor > 0) {
-                return new ClimateMorph(factor, ring.climateTarget());
+                double continentalnessFactor = ring.terrainShaping() != ForcedBiomeZone.TerrainShaping.NONE
+                        ? factor : 0.0;
+                return new ClimateMorph(factor, continentalnessFactor, ring.climateTarget());
             }
         }
         return null;

@@ -2,6 +2,7 @@ package net.denlille.bounded_worlds.biome;
 
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Climate;
 
 /**
  * Represents a forced biome zone with organic circular shape.
@@ -34,10 +35,16 @@ public final class ForcedBiomeZone {
 
     // Noise distorts the circular boundary by ±20% of the radius
     private static final double NOISE_AMPLITUDE = 0.2;
-    // Climate morphing halo around the zone: bounds for the fade-out band width
+    // Base halo around the zone (terrain shaping blend, and the climate halo's minimum)
     private static final double MIN_HALO_WIDTH = 24.0;
     private static final double MAX_HALO_WIDTH = 64.0;
     private static final double HALO_FRACTION = 0.4;
+    // Climate halo widens with the temperature/humidity gap between the zone's
+    // target and its surroundings, so a large gap steps through vanilla's
+    // intermediate bands (taiga, snowy plains…) instead of jumping. Vanilla
+    // temperature bands are ~0.3-0.35 wide: 160 blocks per unit ≈ 50 blocks per band.
+    private static final double CLIMATE_HALO_PER_UNIT = 160.0;
+    private static final double MAX_CLIMATE_HALO_WIDTH = 224.0;
 
     private final int centerX;
     private final int centerZ;
@@ -52,6 +59,7 @@ public final class ForcedBiomeZone {
     // Pre-computed derived values for hot-path performance
     private final double radius;
     private final double haloWidth;
+    private final double climateHaloWidth;
     private final double maxPossibleRadiusSq;
     private final double morphMaxRadiusSq;
     private final double minPossibleRadiusSq;
@@ -70,6 +78,16 @@ public final class ForcedBiomeZone {
 
     public ForcedBiomeZone(int centerX, int centerZ, int size, Holder<Biome> biome, String description,
                            @javax.annotation.Nullable ZoneClimateTarget climateTarget, TerrainShaping terrainShaping) {
+        this(centerX, centerZ, size, biome, description, climateTarget, terrainShaping, -1);
+    }
+
+    /**
+     * @param climateHaloWidth width of the climate-morph halo; ≤ 0 = the base
+     *                         halo (zones persisted before it existed)
+     */
+    public ForcedBiomeZone(int centerX, int centerZ, int size, Holder<Biome> biome, String description,
+                           @javax.annotation.Nullable ZoneClimateTarget climateTarget, TerrainShaping terrainShaping,
+                           double climateHaloWidth) {
         this.centerX = centerX;
         this.centerZ = centerZ;
         this.size = size;
@@ -79,12 +97,13 @@ public final class ForcedBiomeZone {
         this.terrainShaping = terrainShaping;
 
         this.radius = size / 2.0;
-        this.haloWidth = Math.min(MAX_HALO_WIDTH, Math.max(MIN_HALO_WIDTH, radius * HALO_FRACTION));
+        this.haloWidth = baseHalo(radius);
+        this.climateHaloWidth = Math.min(MAX_CLIMATE_HALO_WIDTH, Math.max(haloWidth, climateHaloWidth));
 
         // Pre-compute squared radii for fast reject/accept without sqrt
         double maxR = radius * (1.0 + NOISE_AMPLITUDE);
         this.maxPossibleRadiusSq = maxR * maxR;
-        double morphMaxR = maxR + haloWidth;
+        double morphMaxR = maxR + this.climateHaloWidth;
         this.morphMaxRadiusSq = morphMaxR * morphMaxR;
 
         double minR = radius * (1.0 - NOISE_AMPLITUDE);
@@ -102,20 +121,58 @@ public final class ForcedBiomeZone {
     @javax.annotation.Nullable
     public ZoneClimateTarget climateTarget() { return climateTarget; }
     public TerrainShaping terrainShaping() { return terrainShaping; }
+    public double climateHaloWidth() { return climateHaloWidth; }
+
+    private static double baseHalo(double radius) {
+        return Math.min(MAX_HALO_WIDTH, Math.max(MIN_HALO_WIDTH, radius * HALO_FRACTION));
+    }
+
+    /**
+     * Climate-halo width for a zone of this size: the base halo plus
+     * CLIMATE_HALO_PER_UNIT per unit of the larger temperature/humidity gap
+     * between the target and the natural climate at the zone. Base halo when
+     * either side is unknown.
+     */
+    public static double climateHaloFor(int size, @javax.annotation.Nullable ZoneClimateTarget target,
+                                        @javax.annotation.Nullable Climate.TargetPoint natural) {
+        double base = baseHalo(size / 2.0);
+        if (target == null || natural == null) return base;
+        double dt = Math.abs(Climate.unquantizeCoord(target.temperature()) - Climate.unquantizeCoord(natural.temperature()));
+        double dh = Math.abs(Climate.unquantizeCoord(target.humidity()) - Climate.unquantizeCoord(natural.humidity()));
+        return Math.min(MAX_CLIMATE_HALO_WIDTH, base + CLIMATE_HALO_PER_UNIT * Math.max(dt, dh));
+    }
 
     /**
      * Largest possible extent of the zone including noise distortion and the
      * climate morphing halo — used by planners for spacing constraints.
      */
     public double maxFootprint() {
-        return radius * (1.0 + NOISE_AMPLITUDE) + haloWidth;
+        return radius * (1.0 + NOISE_AMPLITUDE) + climateHaloWidth;
     }
 
-    /** Same as {@link #maxFootprint()} for a zone that does not exist yet. */
+    /**
+     * Upper bound of {@link #maxFootprint()} for a zone that does not exist
+     * yet: its climate halo is not known before placement, so the widest one.
+     */
     public static double maxFootprint(int size) {
-        double r = size / 2.0;
-        double halo = Math.min(MAX_HALO_WIDTH, Math.max(MIN_HALO_WIDTH, r * HALO_FRACTION));
-        return r * (1.0 + NOISE_AMPLITUDE) + halo;
+        return maxFootprint(size, MAX_CLIMATE_HALO_WIDTH);
+    }
+
+    /** {@link #maxFootprint()} for a zone that does not exist yet, with a known climate halo. */
+    public static double maxFootprint(int size, double climateHaloWidth) {
+        return size / 2.0 * (1.0 + NOISE_AMPLITUDE)
+                + Math.min(MAX_CLIMATE_HALO_WIDTH, Math.max(baseHalo(size / 2.0), climateHaloWidth));
+    }
+
+    /**
+     * Climate halo of a zone of this size placed where the natural climate is
+     * {@code natural}, morphing toward its nearest target point — what the
+     * planners will build, so spacing checks can use the real footprint.
+     */
+    public static double climateHaloAt(int size, java.util.List<Climate.ParameterPoint> targetPoints,
+                                       Climate.TargetPoint natural) {
+        Climate.ParameterPoint nearest = ClimateMatcher.nearestParameterPoint(natural, targetPoints);
+        return climateHaloFor(size, nearest == null ? null : ZoneClimateTarget.fromParameterPoint(nearest), natural);
     }
 
     /**
@@ -156,14 +213,19 @@ public final class ForcedBiomeZone {
      */
     public double morphFactor(int blockX, int blockZ) {
         if (climateTarget == null) return 0;
-        return edgeFactor(blockX, blockZ);
+        return edgeFactor(blockX, blockZ, climateHaloWidth);
     }
 
     /**
-     * Pure edge geometry: 1 inside the zone, smoothstep fade to 0 across the
-     * halo. Shared by climate morphing and terrain shaping.
+     * Pure edge geometry over the base halo: 1 inside the zone, smoothstep
+     * fade to 0 across it. Used by terrain shaping (and the continentalness
+     * part of climate morphing, which must follow the reshaped terrain).
      */
     public double edgeFactor(int blockX, int blockZ) {
+        return edgeFactor(blockX, blockZ, haloWidth);
+    }
+
+    private double edgeFactor(int blockX, int blockZ, double haloWidth) {
         double dx = blockX - centerX;
         double dz = blockZ - centerZ;
         double distSq = dx * dx + dz * dz;

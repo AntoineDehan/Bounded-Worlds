@@ -75,10 +75,10 @@ public class ClimateSamplerMixin {
             point = new Climate.TargetPoint(
                     lerp(point.temperature(), target.temperature(), factor),
                     lerp(point.humidity(), target.humidity(), factor),
-                    lerp(point.continentalness(), target.continentalness(), factor),
-                    lerp(point.erosion(), target.erosion(), factor),
+                    lerp(point.continentalness(), target.continentalness(), morph.continentalnessFactor()),
+                    point.erosion(),
                     point.depth(),
-                    lerp(point.weirdness(), target.weirdness(), factor)
+                    point.weirdness()
             );
             changed = true;
         }
