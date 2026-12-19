@@ -88,6 +88,16 @@ public final class BorderBiomeRing {
      * Whether a block position is fully in the ring (past the noised coastline
      * plus the transition halo — the hard-override region).
      */
+    /**
+     * Conservative test: false only when the whole rectangle lies inside the
+     * noised coastline (farthest corner closer than the ring can ever start).
+     */
+    public boolean mayAffectArea(int minX, int minZ, int maxX, int maxZ) {
+        double dx = Math.max(Math.abs(minX - centerX), Math.abs(maxX - centerX));
+        double dz = Math.max(Math.abs(minZ - centerZ), Math.abs(maxZ - centerZ));
+        return dx * dx + dz * dz > definitelyInsideSq;
+    }
+
     public boolean contains(int blockX, int blockZ) {
         double dx = blockX - centerX;
         double dz = blockZ - centerZ;

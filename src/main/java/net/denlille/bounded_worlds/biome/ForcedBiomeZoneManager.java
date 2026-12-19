@@ -133,8 +133,24 @@ public class ForcedBiomeZoneManager {
         return null;
     }
 
+    /**
+     * Whether biome or climate overrides can apply anywhere in this block
+     * rectangle: forced zones and their halos, the border ring, or the
+     * directional bias (overworld-wide). Conservative — false means the
+     * vanilla result is guaranteed.
+     */
+    public static boolean mayAffectBiomes(DimensionEntry entry, int minX, int minZ, int maxX, int maxZ) {
+        if (entry.overworld && DirectionalClimateManager.isEnabled()) return true;
+        for (ForcedBiomeZone zone : entry.zones) {
+            if (zone.mayAffectArea(minX, minZ, maxX, maxZ)) return true;
+        }
+        BorderBiomeRing ring = entry.borderRing;
+        return ring != null && ring.mayAffectArea(minX, minZ, maxX, maxZ);
+    }
+
+    /** Resolves the dimension entry owning this biome source instance, or null. */
     @Nullable
-    private static DimensionEntry entryForBiomeSource(Object biomeSource) {
+    public static DimensionEntry entryForBiomeSource(Object biomeSource) {
         for (DimensionEntry entry : entries) {
             if (entry.biomeSource == biomeSource) {
                 return entry;

@@ -2,6 +2,7 @@ package net.denlille.bounded_worlds.mixin;
 
 import net.denlille.bounded_worlds.biome.DirectionalClimateManager;
 import net.denlille.bounded_worlds.biome.ForcedBiomeZoneManager;
+import net.denlille.bounded_worlds.biome.ZoneBiomeResolver;
 import net.denlille.bounded_worlds.biome.ZoneClimateTarget;
 import net.minecraft.world.level.biome.Climate;
 import org.spongepowered.asm.mixin.Mixin;
@@ -30,6 +31,11 @@ public class ClimateSamplerMixin {
         // Identity lookup resolves the dimension; samplers of unregistered
         // dimensions (the End reads erosion from its sampler!) are never touched
         ForcedBiomeZoneManager.DimensionEntry entry = ForcedBiomeZoneManager.entryForSampler(this);
+        if (entry == null) {
+            // Chunk biome fills use a fresh per-chunk sampler: ZoneBiomeResolver
+            // marks the dimension for the thread while it samples
+            entry = ZoneBiomeResolver.currentEntry();
+        }
         if (entry == null) {
             return;
         }

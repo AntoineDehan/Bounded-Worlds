@@ -123,6 +123,16 @@ public final class ForcedBiomeZone {
      * Deterministic noised circular boundary — the visual blending at edges is
      * handled by the climate morphing halo (see morphFactor), not by dithering.
      */
+    /**
+     * Conservative test: false only when no block of the rectangle can be in
+     * the zone or its climate-morph halo (nearest point beyond the morph radius).
+     */
+    public boolean mayAffectArea(int minX, int minZ, int maxX, int maxZ) {
+        double dx = Math.max(0, Math.max(minX - centerX, centerX - maxX));
+        double dz = Math.max(0, Math.max(minZ - centerZ, centerZ - maxZ));
+        return dx * dx + dz * dz <= morphMaxRadiusSq;
+    }
+
     public boolean contains(int blockX, int blockZ) {
         double dx = blockX - centerX;
         double dz = blockZ - centerZ;
