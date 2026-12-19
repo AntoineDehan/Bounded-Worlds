@@ -23,13 +23,16 @@ import net.minecraft.world.level.levelgen.DensityFunctions;
  * compilers (Bye-Pregen) can still see and compile the wrapped tree, including
  * its interpolated() markers. A custom opaque root node made Bye-Pregen give
  * up on compiling finalDensity entirely. The only custom nodes are
- * Y-independent column lookups (leaves, cached per column by cache2d).
+ * Y-independent column leaves.
  *
- * With w = factor·fade(y) and gap = ramp − v, the original
- * {@code v + w·(max(v, ramp) − v)} equals {@code v + w·max(0, gap)} (raise) and
- * {@code v + w·(min(v, ramp) − v)} equals {@code v + w·min(0, gap)} (carve).
- * Outside zones, in other dimensions, or with shaping disabled, both weights
- * are 0 and vanilla's mul() skips its second argument, so gap is never computed.
+ * With w = factor, s = +1 (raise) / −1 (carve) and gap = ramp − v:
+ * {@code v + w·fade·(max(v, ramp) − v) = v + w·fade·max(0, gap)} for raise and
+ * {@code v + w·fade·(min(v, ramp) − v) = v − w·fade·max(0, −gap)} for carve,
+ * i.e. {@code v + w·fade·s·max(0, s·gap)} for both.
+ *
+ * Vanilla mul() skips its second argument when the first is 0, and the
+ * weight comes first: outside zones, in other dimensions or with shaping
+ * disabled, the cost is one cached column read per block.
  */
 public final class ZoneTerrainShaper {
 
@@ -59,6 +62,7 @@ public final class ZoneTerrainShaper {
      */
     public static DensityFunction wrap(DensityFunction wrapped, Object owner) {
         DensityFunction value = DensityFunctions.cacheOnce(wrapped);
+        DensityFunction sign = column(owner, Kind.SIGN);
 
         // smoothstep(clampedMap(y, 20, 35, 0, 1)) = t²·(3 − 2t)
         DensityFunction t = DensityFunctions.yClampedGradient(FADE_BOTTOM_Y, FADE_TOP_Y, 0.0, 1.0);
@@ -66,10 +70,6 @@ public final class ZoneTerrainShaper {
                 DensityFunctions.mul(t, t),
                 DensityFunctions.add(DensityFunctions.constant(3.0),
                         DensityFunctions.mul(DensityFunctions.constant(-2.0), t)));
-
-        // Column weight first: mul() skips its second argument when the first is 0
-        DensityFunction raiseWeight = DensityFunctions.mul(column(owner, Kind.RAISE_FACTOR), depthFade);
-        DensityFunction carveWeight = DensityFunctions.mul(column(owner, Kind.CARVE_FACTOR), depthFade);
 
         // ramp = clamp((targetY − y)·0.1, −2, 2)
         DensityFunction ramp = DensityFunctions.add(
@@ -79,25 +79,39 @@ public final class ZoneTerrainShaper {
         ).clamp(-MAX_ABS_DENSITY, MAX_ABS_DENSITY);
 
         DensityFunction gap = DensityFunctions.add(ramp, DensityFunctions.mul(DensityFunctions.constant(-1.0), value));
+        DensityFunction delta = DensityFunctions.mul(sign,
+                DensityFunctions.max(DensityFunctions.zero(), DensityFunctions.mul(sign, gap)));
 
-        return DensityFunctions.add(value, DensityFunctions.add(
-                DensityFunctions.mul(raiseWeight, DensityFunctions.max(DensityFunctions.zero(), gap)),
-                DensityFunctions.mul(carveWeight, DensityFunctions.min(DensityFunctions.zero(), gap))));
+        // Weight first, then depthFade (0 below Y=20): each mul skips the rest when 0
+        return DensityFunctions.add(value,
+                DensityFunctions.mul(column(owner, Kind.WEIGHT), DensityFunctions.mul(depthFade, delta)));
     }
 
     private static DensityFunction column(Object owner, Kind kind) {
-        return DensityFunctions.cache2d(new ColumnValue(owner, kind));
+        // cache2d lets column-wise evaluators (Bye-Pregen) reuse the value down
+        // the column; per-block evaluation is served by ColumnValue's own cache
+        return DensityFunctions.cache2d(new ColumnValue(owner, kind, false));
     }
 
-    enum Kind { TARGET_Y, RAISE_FACTOR, CARVE_FACTOR }
+    enum Kind { WEIGHT, SIGN, TARGET_Y }
 
     /**
      * Y-independent per-column lookup of the zone shaping. Contains no
      * interpolated() marker, so density compilers can bind it as a leaf.
-     * Being a record, equality is by owner identity (RandomState) + kind,
-     * which is what NoiseChunk cache keys need.
+     *
+     * Vanilla's Cache2D only remembers the last column, and NoiseChunk walks
+     * Z innermost, so it misses on nearly every block. Each per-chunk copy
+     * made by mapAll therefore keeps a 16×16 cache, so the zone lookup runs
+     * once per column instead of once per block. The shared root instance has
+     * no cache. Entries are immutable and published by a single reference
+     * write, so a copy shared across threads stays correct.
+     *
+     * The cache array is only allocated on the first read: outside zones the
+     * weight is 0 and mul() never evaluates the sign and target leaves, and a
+     * NoiseChunk also maps router copies it never evaluates, so most copies
+     * never need one.
      */
-    record ColumnValue(Object owner, Kind kind) implements DensityFunction.SimpleFunction {
+    static final class ColumnValue implements DensityFunction.SimpleFunction {
 
         // Bounds must be true: vanilla min()/max() use them to skip work
         private static final double TARGET_Y_MIN;
@@ -115,29 +129,72 @@ public final class ZoneTerrainShaper {
             TARGET_Y_MAX = highest;
         }
 
+        private record Entry(int x, int z, double value) {}
+
+        private final Object owner;
+        private final Kind kind;
+        private final boolean cached;
+        // Lazily allocated, see class comment. Racing threads may each allocate
+        // one: the loser's entries are simply looked up again
+        private Entry[] cache;
+
+        ColumnValue(Object owner, Kind kind, boolean cached) {
+            this.owner = owner;
+            this.kind = kind;
+            this.cached = cached;
+        }
+
         @Override
         public double compute(FunctionContext context) {
+            int x = context.blockX();
+            int z = context.blockZ();
+            if (!cached) return lookup(x, z);
+            Entry[] cache = this.cache;
+            if (cache == null) {
+                cache = new Entry[256];
+                this.cache = cache;
+            }
+            int slot = ((x & 15) << 4) | (z & 15);
+            Entry entry = cache[slot];
+            if (entry != null && entry.x == x && entry.z == z) return entry.value;
+            double value = lookup(x, z);
+            cache[slot] = new Entry(x, z, value);
+            return value;
+        }
+
+        private double lookup(int x, int z) {
             if (!ForcedBiomeZoneManager.isTerrainShapingActive(owner)) return 0.0;
-            ForcedBiomeZoneManager.TerrainShape shape =
-                    ForcedBiomeZoneManager.getTerrainShapeAt(owner, context.blockX(), context.blockZ());
+            ForcedBiomeZoneManager.TerrainShape shape = ForcedBiomeZoneManager.getTerrainShapeAt(owner, x, z);
             if (shape == null) return 0.0;
             return switch (kind) {
+                case WEIGHT -> shape.factor();
+                case SIGN -> shape.mode() == ForcedBiomeZone.TerrainShaping.CARVE_BASIN ? -1.0 : 1.0;
                 case TARGET_Y -> shape.mode().targetSurfaceY() + HILL_AMPLITUDE * ForcedBiomeZone.sampleNoise(
-                        context.blockX() + HILL_NOISE_OFFSET_X, context.blockZ() + HILL_NOISE_OFFSET_Z,
-                        HILL_NOISE_SCALE_RADIUS);
-                case RAISE_FACTOR -> shape.mode() == ForcedBiomeZone.TerrainShaping.RAISE_ISLAND ? shape.factor() : 0.0;
-                case CARVE_FACTOR -> shape.mode() == ForcedBiomeZone.TerrainShaping.CARVE_BASIN ? shape.factor() : 0.0;
+                        x + HILL_NOISE_OFFSET_X, z + HILL_NOISE_OFFSET_Z, HILL_NOISE_SCALE_RADIUS);
             };
         }
 
         @Override
+        public DensityFunction mapAll(Visitor visitor) {
+            // Called once per NoiseChunk: give each chunk its own column cache
+            return visitor.apply(new ColumnValue(owner, kind, true));
+        }
+
+        @Override
         public double minValue() {
-            return kind == Kind.TARGET_Y ? TARGET_Y_MIN : 0.0;
+            return switch (kind) {
+                case WEIGHT -> 0.0;
+                case SIGN -> -1.0;
+                case TARGET_Y -> TARGET_Y_MIN;
+            };
         }
 
         @Override
         public double maxValue() {
-            return kind == Kind.TARGET_Y ? TARGET_Y_MAX : 1.0;
+            return switch (kind) {
+                case WEIGHT, SIGN -> 1.0;
+                case TARGET_Y -> TARGET_Y_MAX;
+            };
         }
 
         @Override
